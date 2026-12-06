@@ -81,11 +81,22 @@ PRESETS = {
         "mode": "bw", "threshold": 128, "speckle": 6, "alphamax": 1.0, "opttol": 0.2,
         "remove_bg": True, "denoise": 3, "upscale_to": 2500,
     },
+    "Fotografija (posterizacija)": {
+        "mode": "color", "colors": 32, "palette": "", "speckle": 12, "corner": 60,
+        "length": 5.0, "splice": 45, "curve": "spline", "denoise": 3, "upscale_to": 0,
+        "max_side": 1600, "remove_bg": False,
+    },
     "Tehnična risba (ostri vogali)": {
         "mode": "bw", "threshold": 140, "speckle": 4, "alphamax": 0.3, "opttol": 0.1,
         "remove_bg": True, "denoise": 0, "upscale_to": 2500,
     },
 }
+
+
+AUTO = "Samodejno (za vsako sliko)"
+# ključi, ki jih določi samodejna prepoznava; ostale (enote, krivulje …) ostanejo uporabnikove
+AUTO_KEYS = ("mode", "colors", "palette", "threshold", "invert", "remove_bg", "speckle",
+             "denoise", "upscale_to", "max_side", "alphamax", "opttol", "length")
 
 
 def have_potrace() -> bool:
@@ -329,6 +340,173 @@ def convert_image(src: str | Path, opts: dict) -> tuple[str, dict]:
     return svg, stats
 
 
+# --------------------------------------------------------------------------
+# Samodejna prepoznava vrste slike
+# --------------------------------------------------------------------------
+def _otsu(hist: list[int]) -> int:
+    total = sum(hist)
+    sum_all = sum(i * h for i, h in enumerate(hist))
+    w_b = sum_b = 0
+    best, thr = -1.0, 128
+    for t in range(256):
+        w_b += hist[t]
+        if w_b == 0:
+            continue
+        w_f = total - w_b
+        if w_f == 0:
+            break
+        sum_b += t * hist[t]
+        m_b, m_f = sum_b / w_b, (sum_all - sum_b) / w_f
+        between = w_b * w_f * (m_b - m_f) ** 2
+        if between > best + 1e-9:
+            best, thr = between, round((m_b + m_f) / 2)   # sredina med razredoma: stabilno tudi pri čisti ČB
+    return thr
+
+
+def analyze_image(src: str | Path) -> tuple[dict, dict]:
+    """Prepozna vrsto slike in vrne (nastavitve, opis).
+
+    Vrste: bw (ČB znak/sken), line (ČB tanke črte), logo (malo barv),
+    illustration (več ploskovnih barv), photo (prelivi, fotografija).
+    """
+    im = Image.open(src)
+    fmt = (im.format or "").upper()
+    im = ImageOps.exif_transpose(im).convert("RGBA")
+    W, H = im.size
+    long_side = max(W, H)
+
+    small = im.copy()
+    small.thumbnail((360, 360), Image.NEAREST)          # NEAREST ohrani izvirne barve
+    a = small.getchannel("A")
+    opaque_mask = a.point(lambda v: 255 if v > 127 else 0)
+    n_px = small.width * small.height
+    n_opaque = sum(1 for v in opaque_mask.tobytes() if v) or 1
+    transparent_share = 1 - n_opaque / n_px
+    rgb = Image.new("RGB", small.size, (255, 255, 255))
+    rgb.paste(small.convert("RGB"), mask=opaque_mask)
+    if fmt in ("JPEG", "JPG", "WEBP"):
+        rgb_clean = rgb.filter(ImageFilter.MedianFilter(3))
+    else:
+        rgb_clean = rgb
+
+    # nasičenost (samo neprosojne točke)
+    sat = rgb_clean.convert("HSV").getchannel("S")
+    sats = [s for s, m in zip(sat.tobytes(), opaque_mask.tobytes()) if m]
+    grayish = sum(1 for v in sats if v < 40) / max(1, len(sats))
+
+    # ČB: skoraj vse točke blizu obeh skrajnosti
+    gray = rgb_clean.convert("L")
+    gvals = [g for g, m in zip(gray.tobytes(), opaque_mask.tobytes()) if m]
+    hist = [0] * 256
+    for g in gvals:
+        hist[g] += 1
+    thr = _otsu(hist)
+    dark = sum(hist[:thr])
+    light = len(gvals) - dark
+    lo = sum(hist[:max(0, thr - 50)])
+    hi = sum(hist[min(255, thr + 50):])
+    bimodal = (lo + hi) / max(1, len(gvals))
+
+    # barve: koliko barv pokrije 97 % slike
+    q = rgb_clean.quantize(colors=64, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+    counts = sorted((c for c, _ in (q.getcolors(64) or [])), reverse=True)
+    total = sum(counts) or 1
+    acc, k97 = 0, 0
+    for c in counts:
+        acc += c
+        k97 += 1
+        if acc / total >= 0.97:
+            break
+    # združi podobne pomembne barve (odtenki zaradi JPEG / robov)
+    pal = q.getpalette()[:64 * 3]
+    sig = []
+    for cnt, idx in sorted(q.getcolors(64) or [], reverse=True):
+        if cnt / total < 0.004:
+            continue
+        c = tuple(pal[idx * 3: idx * 3 + 3])
+        if all(sum((x - y) ** 2 for x, y in zip(c, d)) > 40 ** 2 for d in sig):
+            sig.append(c)
+    n_sig = len(sig)
+
+    # prelivi: delež sosednjih točk z majhno, a neničelno razliko
+    px = list(gray.tobytes())
+    w = gray.width
+    smooth = steps = 0
+    for i in range(0, len(px) - w - 1, 3):
+        d = abs(px[i] - px[i + 1]) + abs(px[i] - px[i + w])
+        steps += 1
+        if 2 <= d <= 14:
+            smooth += 1
+    gradient = smooth / max(1, steps)
+
+    # ozadje: enoten rob
+    bw_, bh_ = rgb_clean.size
+    rp = rgb_clean.load()
+    border = [rp[x, 0] for x in range(bw_)] + [rp[x, bh_ - 1] for x in range(bw_)] + \
+             [rp[0, y] for y in range(bh_)] + [rp[bw_ - 1, y] for y in range(bh_)]
+    bgc = Counter(border).most_common(1)[0][0]
+    border_uniform = sum(1 for c in border if sum((x - y) ** 2 for x, y in zip(c, bgc)) < 35 ** 2) / len(border)
+
+    # odločitev
+    if grayish > 0.97 and bimodal > 0.93:
+        ink = (dark if dark <= light else light) / max(1, len(gvals))
+        kind = "line" if ink < 0.06 else "bw"
+    elif gradient > 0.22 and k97 > 24:
+        kind = "photo"
+    elif n_sig <= 8 and gradient < 0.15:
+        kind = "logo"
+    else:
+        kind = "illustration"
+
+    o = {}
+    speck = max(2, round(long_side / 300))
+    if kind in ("bw", "line"):
+        invert = dark > light * 1.5                       # svetlo besedilo na temni podlagi
+        o.update(mode="bw", threshold=int(min(230, max(25, thr))), invert=bool(invert), remove_bg=True,
+                 speckle=speck * (1 if kind == "line" else 2),
+                 alphamax=0.6 if kind == "line" else 1.0, opttol=0.15 if kind == "line" else 0.2,
+                 denoise=0 if kind == "line" else 3,
+                 upscale_to=2500 if long_side < 2500 else 0, max_side=6000)
+    elif kind == "logo":
+        o.update(mode="color", colors=max(2, min(12, n_sig)), palette="",
+                 remove_bg=bool(transparent_share > 0.01 or border_uniform > 0.9),
+                 speckle=speck * 2, denoise=3 if fmt in ("JPEG", "JPG", "WEBP") else 0,
+                 upscale_to=2000 if long_side < 2000 else 0, max_side=5000, length=4.0)
+    elif kind == "illustration":
+        o.update(mode="color", colors=max(8, min(40, n_sig + 4, k97 + 2)), palette="",
+                 remove_bg=bool(transparent_share > 0.01 or border_uniform > 0.97),
+                 speckle=speck * 2, denoise=3 if fmt in ("JPEG", "JPG", "WEBP") else 0,
+                 upscale_to=1600 if long_side < 1600 else 0, max_side=4000, length=4.0)
+    else:  # photo
+        o.update(mode="color", colors=32, palette="", remove_bg=False, speckle=max(8, speck * 3),
+                 denoise=3, upscale_to=0, max_side=1600, length=5.0)
+
+    names = {"bw": "ČB znak / sken", "line": "ČB črtna risba", "logo": "logotip",
+             "illustration": "ilustracija", "photo": "fotografija"}
+    parts = [names[kind]]
+    if o["mode"] == "color":
+        parts.append(f"{o['colors']} barv")
+    else:
+        parts.append(f"prag {o['threshold']}" + (", obrnjeno" if o.get("invert") else ""))
+    if o.get("remove_bg"):
+        parts.append("brez ozadja")
+    info = {"kind": kind, "label": names[kind], "summary": " · ".join(parts),
+            "metrics": {"grayish": round(grayish, 3), "bimodal": round(bimodal, 3), "k97": k97,
+                        "n_sig": n_sig, "gradient": round(gradient, 3),
+                        "border_uniform": round(border_uniform, 3), "format": fmt}}
+    return o, info
+
+
+def resolve_opts(src, opts: dict) -> tuple[dict, dict | None]:
+    """Če je vklopljeno samodejno, prepiše ključe AUTO_KEYS z nastavitvami za to sliko."""
+    if not opts.get("auto"):
+        return opts, None
+    found, info = analyze_image(src)
+    o = dict(opts)
+    o.update({k: v for k, v in found.items() if k in AUTO_KEYS})
+    return o, info
+
+
 def output_path_for(src: Path, root: Path | None, out_dir: str | None) -> Path:
     if out_dir:
         rel = src.relative_to(root).parent if root and src.is_relative_to(root) else Path()
@@ -356,7 +534,10 @@ def convert_file_job(src: str, dst: str, opts: dict, conflict: str) -> dict:
                 return {"src": src, "dst": dst, "status": "preskočeno"}
             if conflict == "rename":
                 dstp = unique_path(dstp)
-        svg, st = convert_image(srcp, opts)
+        o, info = resolve_opts(srcp, opts)
+        svg, st = convert_image(srcp, o)
+        if info:
+            st["auto"] = info["summary"]
         dstp.parent.mkdir(parents=True, exist_ok=True)
         tmp = dstp.with_suffix(".svg.tmp")
         tmp.write_text(svg, encoding="utf-8")
@@ -408,7 +589,8 @@ def cli(argv) -> int:
     ap = argparse.ArgumentParser(prog="vektorizator", description="Paketna pretvorba JPG/PNG v SVG.")
     ap.add_argument("vhodi", nargs="+", help="datoteke ali mape")
     ap.add_argument("-o", "--izhod", help="izhodna mapa (privzeto: podmapa svg/ poleg izvirnika)")
-    ap.add_argument("-p", "--preset", choices=list(PRESETS), help="prednastavitev")
+    ap.add_argument("-p", "--preset", choices=["auto"] + list(PRESETS),
+                    help="prednastavitev; privzeto 'auto' = samodejna prepoznava za vsako sliko")
     ap.add_argument("-r", "--rekurzivno", action="store_true", help="vključi podmape")
     ap.add_argument("-j", "--procesi", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     ap.add_argument("--obstojece", choices=["overwrite", "skip", "rename"], default="overwrite")
@@ -423,8 +605,13 @@ def cli(argv) -> int:
     a = ap.parse_args(argv)
 
     opts = dict(DEFAULTS)
-    if a.preset:
+    if a.preset and a.preset != "auto":
         opts.update(PRESETS[a.preset])
+    else:
+        opts["auto"] = True
+        # ročno podane zastavice imajo prednost pred samodejnim
+        if any(x is not None and x is not False for x in (a.bw, a.barve, a.paleta, a.prag, a.madezi)):
+            opts["auto"] = False
     if a.bw: opts["mode"] = "bw"
     if a.barve is not None: opts["colors"] = a.barve
     if a.paleta: opts["palette"] = a.paleta
@@ -451,6 +638,8 @@ def cli(argv) -> int:
             else:
                 ok += 1
                 extra = f"{r.get('paths', '')} poti, {len(r.get('colors', []))} barv, {r.get('bytes', 0)//1024} KB" if r["status"] == "OK" else ""
+                if r.get("auto"):
+                    extra += f"  [{r['auto']}]"
                 print(f"[{i}/{len(jobs)}] {r['status']}  {r['dst']}  {extra}")
     print(f"Končano: {ok} uspešno, {err} napak, {time.time() - t0:.1f} s")
     return 0 if err == 0 else 2
@@ -499,7 +688,13 @@ def run_gui():
     from tkinter import ttk, filedialog, messagebox
     from PIL import ImageTk
 
-    root = tk.Tk()
+    try:  # povleci in spusti (pip install tkinterdnd2)
+        from tkinterdnd2 import TkinterDnD, DND_FILES  # type: ignore
+        root = TkinterDnD.Tk()
+        dnd_ok = True
+    except Exception:  # noqa: BLE001
+        root = tk.Tk()
+        DND_FILES, dnd_ok = None, False
     root.title(f"{APP_NAME} — JPG/PNG v SVG")
     root.geometry("1360x840")
     root.minsize(1000, 640)
@@ -524,7 +719,7 @@ def run_gui():
             V[k] = tk.DoubleVar(value=float(val))
         else:
             V[k] = tk.StringVar(value=str(val))
-    preset_var = tk.StringVar(value=saved.get("preset", "Logotip (malo barv)"))
+    preset_var = tk.StringVar(value=saved.get("preset", AUTO))
     out_mode = tk.StringVar(value=saved.get("out_mode", "beside"))
     out_dir = tk.StringVar(value=saved.get("out_dir", ""))
     conflict = tk.StringVar(value=saved.get("conflict", "overwrite"))
@@ -538,6 +733,7 @@ def run_gui():
                 o[k] = var.get()
             except tk.TclError:
                 o[k] = DEFAULTS[k]
+        o["auto"] = preset_var.get() == AUTO
         return o
 
     files: dict[str, tuple[Path, Path | None]] = {}  # iid -> (pot, koren)
@@ -553,11 +749,13 @@ def run_gui():
     # levo: seznam datotek
     left = ttk.Frame(body)
     body.add(left, weight=2)
-    tree = ttk.Treeview(left, columns=("stanje", "info"), show="tree headings", selectmode="extended")
+    tree = ttk.Treeview(left, columns=("vrsta", "stanje", "info"), show="tree headings", selectmode="extended")
     tree.heading("#0", text="Datoteka")
+    tree.heading("vrsta", text="Prepoznano")
     tree.heading("stanje", text="Stanje")
     tree.heading("info", text="Rezultat")
-    tree.column("#0", width=170, minwidth=100)
+    tree.column("#0", width=150, minwidth=100)
+    tree.column("vrsta", width=110, minwidth=70)
     tree.column("stanje", width=70, minwidth=60, anchor="center")
     tree.column("info", width=170, minwidth=80)
     sb = ttk.Scrollbar(left, orient="vertical", command=tree.yview)
@@ -660,8 +858,11 @@ def run_gui():
     right.columnconfigure(1, weight=1)
     ttk.Label(right, text="Prednastavitev", style="Head.TLabel").grid(row=row[0], column=0, columnspan=2, sticky="w", pady=(4, 0))
     row[0] += 1
-    preset_cb = ttk.Combobox(right, textvariable=preset_var, values=list(PRESETS) + ["Po meri"], state="readonly")
+    preset_cb = ttk.Combobox(right, textvariable=preset_var, values=[AUTO] + list(PRESETS) + ["Po meri"], state="readonly")
     preset_cb.grid(row=row[0], column=0, columnspan=2, sticky="ew", pady=2)
+    row[0] += 1
+    auto_lbl = ttk.Label(right, text="", foreground="#0a5c8a", wraplength=340, justify="left")
+    auto_lbl.grid(row=row[0], column=0, columnspan=2, sticky="w")
     row[0] += 1
 
     section("Način")
@@ -756,6 +957,48 @@ def run_gui():
     btn_run_sel = ttk.Button(rf, text="Pretvori izbrane")
     btn_run_sel.pack(side="right")
 
+    # ---------------- namig za prazen seznam ----------------
+    hint = tk.Label(left, text=("Povleci slike ali mape sem\n\nali uporabi »Dodaj slike« / »Dodaj mapo«"
+                                if dnd_ok else "Uporabi »Dodaj slike« / »Dodaj mapo«\n\n"
+                                "(za povleci-in-spusti: pip install tkinterdnd2)"),
+                    fg="#6b7280", bg="white", justify="center")
+
+    def update_hint():
+        if files:
+            hint.place_forget()
+        else:
+            hint.place(relx=0.5, rely=0.5, anchor="center")
+
+    # ---------------- samodejna prepoznava v ozadju ----------------
+    ui_q: "queue.Queue" = queue.Queue()
+    analysis_cache: dict = {}
+    analyze_q: "queue.Queue" = queue.Queue()
+
+    def analysis_for(f: Path):
+        try:
+            key = (str(f), f.stat().st_mtime)
+        except OSError:
+            key = (str(f), 0)
+        if key not in analysis_cache:
+            analysis_cache[key] = analyze_image(f)
+        return analysis_cache[key]
+
+    def resolve_cached(f, opts):
+        found, info = analysis_for(Path(f))
+        o = dict(opts)
+        o.update({k: v for k, v in found.items() if k in AUTO_KEYS})
+        return o, info
+
+    def analyzer():
+        while True:
+            iid, f = analyze_q.get()
+            try:
+                _, info = analysis_for(f)
+                ui_q.put(("kind", iid, info["summary"]))
+            except Exception as e:  # noqa: BLE001
+                ui_q.put(("kind", iid, f"? ({type(e).__name__})"))
+    threading.Thread(target=analyzer, daemon=True).start()
+
     # ---------------- datoteke ----------------
     def add_paths(paths, rec=None):
         rec = recursive.get() if rec is None else rec
@@ -765,10 +1008,12 @@ def run_gui():
             if str(f) in known:
                 continue
             label = str(f.relative_to(rt)) if rt else f.name
-            iid = tree.insert("", "end", text=label, values=("", ""))
+            iid = tree.insert("", "end", text=label, values=("…", "", ""))
             files[iid] = (f, rt)
             known.add(str(f))
+            analyze_q.put((iid, f))
             n += 1
+        update_hint()
         status.config(text=f"Dodanih {n} slik, skupaj {len(files)}.")
         if n and not tree.selection():
             first = tree.get_children()[0]
@@ -790,6 +1035,7 @@ def run_gui():
         for iid in tree.selection():
             tree.delete(iid)
             files.pop(iid, None)
+        update_hint()
 
     def clear_all():
         for iid in tree.get_children():
@@ -797,6 +1043,7 @@ def run_gui():
         files.clear()
         cv_src.delete("all")
         cv_svg.delete("all")
+        update_hint()
 
     ttk.Button(toolbar, text="Dodaj slike…", command=add_files).pack(side="left")
     ttk.Button(toolbar, text="Dodaj mapo…", command=add_folder).pack(side="left", padx=4)
@@ -806,6 +1053,7 @@ def run_gui():
     eng = []
     eng.append("VTracer " + (getattr(vtracer, "__version__", "") or "OK") if vtracer else "VTracer MANJKA")
     eng.append("potrace OK" if have_potrace() else "potrace ni nameščen")
+    eng.append("povleci-in-spusti OK" if dnd_ok else "povleci-in-spusti: pip install tkinterdnd2")
     eng.append("predogled OK" if (shutil.which("rsvg-convert") or _has_cairosvg()) else "predogled: namesti librsvg2-bin")
     ttk.Label(toolbar, text="  ·  ".join(eng), foreground="#6b7280").pack(side="right")
 
@@ -813,7 +1061,6 @@ def run_gui():
 
     # ---------------- predogled ----------------
     pv_state = {"job": 0, "after": None, "svg": None, "src": None, "img_src": None, "img_svg": None}
-    ui_q: "queue.Queue" = queue.Queue()
 
     def fit(img: Image.Image, cw, ch, zoom_mode):
         if zoom_mode.startswith("200") or zoom_mode.startswith("400"):
@@ -882,11 +1129,14 @@ def run_gui():
             try:
                 src = Image.open(f)
                 src = ImageOps.exif_transpose(src).convert("RGBA")
-                svg, st = convert_image(f, opts)
+                o, info = opts, None
+                if opts.get("auto"):
+                    o, info = resolve_cached(f, opts)
+                svg, st = convert_image(f, o)
                 png = render_svg_png(svg, cw * zk, ch * zk)
-                ui_q.put(("preview", job, src, png, svg, st, None))
+                ui_q.put(("preview", job, src, png, svg, st, None, o if info else None, info))
             except Exception as e:  # noqa: BLE001
-                ui_q.put(("preview", job, None, None, None, None, f"{type(e).__name__}: {e}"))
+                ui_q.put(("preview", job, None, None, None, None, f"{type(e).__name__}: {e}", None, None))
         threading.Thread(target=work, daemon=True).start()
 
     def redraw_preview(*_):
@@ -895,8 +1145,13 @@ def run_gui():
             show(cv_svg, pv_state["png"], "img_svg")
 
     tree.bind("<<TreeviewSelect>>", lambda e: schedule_preview())
+    def on_var_change(*_):
+        if applying["on"]:
+            return
+        mark_custom()
+        schedule_preview()
     for var in V.values():
-        var.trace_add("write", lambda *a: (mark_custom(), schedule_preview()))
+        var.trace_add("write", on_var_change)
     zoom_cb.bind("<<ComboboxSelected>>", lambda e: schedule_preview())
     cv_svg.bind("<Configure>", lambda e: redraw_preview())
 
@@ -909,7 +1164,11 @@ def run_gui():
     def apply_preset(*_):
         p = PRESETS.get(preset_var.get())
         if not p:
+            if preset_var.get() == AUTO:
+                auto_lbl.config(text="Nastavitve se določijo za vsako sliko posebej.")
+                schedule_preview()
             return
+        auto_lbl.config(text="")
         applying["on"] = True
         try:
             for k, v in p.items():
@@ -983,6 +1242,8 @@ def run_gui():
             if not tree.exists(iid):
                 continue
             tree.set(iid, "stanje", r["status"])
+            if r.get("auto"):
+                tree.set(iid, "vrsta", r["auto"])
             if r["status"] == "OK":
                 batch["ok"] += 1
                 tree.set(iid, "info", f"{r['paths']} poti · {len(r['colors'])} barv · {r['bytes'] // 1024} KB")
@@ -1023,13 +1284,30 @@ def run_gui():
         try:
             while True:
                 msg = ui_q.get_nowait()
+                if msg[0] == "kind":
+                    _, iid, summary = msg
+                    if tree.exists(iid):
+                        tree.set(iid, "vrsta", summary)
+                    continue
                 if msg[0] == "preview":
-                    _, job, src, png, svg, st, err = msg
+                    _, job, src, png, svg, st, err, auto_o, info = msg
                     if job != pv_state["job"]:
                         continue
                     if err:
                         pv_stats.config(text="Napaka: " + err)
                         continue
+                    if auto_o and preset_var.get() == AUTO:
+                        # prikaži, kaj je samodejno izbrano za to sliko
+                        applying["on"] = True
+                        try:
+                            for k in AUTO_KEYS:
+                                if k in auto_o and str(V[k].get()) != str(auto_o[k]):
+                                    V[k].set(auto_o[k])
+                        finally:
+                            applying["on"] = False
+                        auto_lbl.config(text="Prepoznano: " + info["summary"])
+                    elif preset_var.get() != AUTO:
+                        auto_lbl.config(text="")
                     pv_state.update(src=src, png=png, svg=svg)
                     redraw_preview()
                     tw, th = st["trace_size"]
@@ -1057,11 +1335,23 @@ def run_gui():
         root.destroy()
     root.protocol("WM_DELETE_WINDOW", on_close)
 
-    # povleci in spusti (če je tkinterdnd2 nameščen)
-    try:
-        from tkinterdnd2 import DND_FILES  # type: ignore  # noqa: F401
-    except Exception:  # noqa: BLE001
-        pass
+    # ---------------- povleci in spusti ----------------
+    def on_drop(e):
+        from urllib.parse import unquote, urlparse
+        paths = []
+        for item in root.tk.splitlist(e.data):
+            if item.startswith("file://"):
+                item = unquote(urlparse(item).path)
+            paths.append(item)
+        add_paths(paths)
+        return e.action
+    if dnd_ok:
+        for wdg in (tree, cv_src, cv_svg, hint):
+            try:
+                wdg.drop_target_register(DND_FILES)
+                wdg.dnd_bind("<<Drop>>", on_drop)
+            except Exception:  # noqa: BLE001
+                pass
 
     # argumenti ob zagonu (npr. iz upravitelja datotek)
     if len(sys.argv) > 1:
@@ -1069,11 +1359,12 @@ def run_gui():
 
     if "opts" not in saved:  # prvi zagon: uveljavi izbrano prednastavitev
         root.after(50, apply_preset)
+    root.after(60, update_hint)
 
     def init_sashes():
         tot = body.winfo_width()
         if tot > 600:
-            body.sashpos(0, int(tot * 0.27))
+            body.sashpos(0, int(tot * 0.32))
             body.sashpos(1, tot - 410)
     root.after(120, init_sashes)
 

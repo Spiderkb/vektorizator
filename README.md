@@ -8,7 +8,9 @@ Lokalna aplikacija za paketno vektoriziranje. Barvne slike obdela VTracer, črno
 bash namesti.sh
 ```
 
-Ročno: `sudo apt install python3-tk potrace librsvg2-bin` in `pip install vtracer pillow`.
+Ročno: `sudo apt install python3-tk potrace librsvg2-bin` in `pip install vtracer pillow tkinterdnd2`.
+
+Če je bilo okolje že nameščeno: `.venv/bin/pip install --ignore-installed pillow tkinterdnd2`
 
 ## Grafični vmesnik
 
@@ -17,16 +19,29 @@ Ročno: `sudo apt install python3-tk potrace librsvg2-bin` in `pip install vtrac
 .venv/bin/python vektorizator.py mapa/      # takoj doda slike iz mape
 ```
 
-1. **Dodaj slike / Dodaj mapo** (po želji tudi s podmapami).
-2. Izberi **prednastavitev**, nato po potrebi popravi nastavitve. Predogled izbrane slike se sproti posodablja.
+1. **Povleci slike ali mape** v okno ali uporabi **Dodaj slike / Dodaj mapo** (po želji tudi s podmapami).
+2. Privzeta prednastavitev je **Samodejno (za vsako sliko)**: aplikacija prepozna vrsto slike in za vsako datoteko posebej izbere nastavitve. Prepoznana vrsta je v stolpcu *Prepoznano*, izbrane vrednosti pa so ob izboru slike vidne v nastavitvah. Ko katerokoli nastavitev spremeniš, se prednastavitev preklopi na *Po meri* in velja za vse slike.
 3. Izberi **izhod**: podmapa `svg/` poleg izvirnika ali svoja mapa, pri čemer se struktura podmap ohrani.
 4. **Pretvori vse** ali **Pretvori izbrane**. Obdelava teče vzporedno v več procesih.
 
 Nastavitve se shranijo v `~/.config/vektorizator/nastavitve.json`.
 
+## Samodejna prepoznava
+
+| Vrsta | Kako jo prepozna | Kaj nastavi |
+|---|---|---|
+| ČB znak / sken | sivine, dve jasni skupini svetlosti | potrace, prag po Otsuju, obrne pri svetlem na temnem, brez ozadja |
+| ČB črtna risba | kot zgoraj, črnila pod 6 % | ostrejši vogali, brez glajenja šuma |
+| Logotip | do 8 izrazitih barv, brez prelivov | število barv = izrazite barve, odstrani enotno ozadje |
+| Ilustracija | več ploskovnih barv | 8–40 barv |
+| Fotografija | veliko barv in prelivov | 32 barv, obdelava do 1600 px |
+
+Za JPG vklopi odstranjevanje šuma, majhne slike pa pred sledenjem poveča. Enote, krivulje in izhod ostanejo, kot jih nastaviš.
+
 ## Ukazna vrstica
 
 ```bash
+python3 vektorizator.py --cli slike/ -r -o izhod/                 # samodejno za vsako sliko
 python3 vektorizator.py --cli slike/ -r -o izhod/ -p "Logotip (malo barv)" --brez-ozadja
 python3 vektorizator.py --cli skeni/ -o izhod/ -p "Črno-belo / sken" --prag 140
 python3 vektorizator.py --cli logo.jpg -o izhod/ --paleta "#000000,#e30613" --mm 300

@@ -9,7 +9,7 @@ sudo apt-get install -y python3-tk python3-venv potrace librsvg2-bin
 echo "== Python okolje =="
 python3 -m venv --system-site-packages "$DIR/.venv"
 "$DIR/.venv/bin/pip" install --upgrade pip >/dev/null
-"$DIR/.venv/bin/pip" install --ignore-installed vtracer pillow
+"$DIR/.venv/bin/pip" install --ignore-installed vtracer pillow tkinterdnd2
 
 echo "== Bližnjica v meniju =="
 mkdir -p "$HOME/.local/share/applications"
