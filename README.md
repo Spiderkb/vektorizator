@@ -8,9 +8,9 @@ Lokalna aplikacija za paketno vektoriziranje. Barvne slike obdela VTracer, črno
 bash namesti.sh
 ```
 
-Ročno: `sudo apt install python3-tk potrace librsvg2-bin` in `pip install vtracer pillow tkinterdnd2`.
+Ročno: `sudo apt install python3-tk potrace librsvg2-bin` in `pip install vtracer pillow tkinterdnd2 numpy scipy`.
 
-Če je bilo okolje že nameščeno: `.venv/bin/pip install --ignore-installed pillow tkinterdnd2`
+Če je bilo okolje že nameščeno: `.venv/bin/pip install --ignore-installed pillow tkinterdnd2 numpy scipy`
 
 ## Grafični vmesnik
 
@@ -38,6 +38,16 @@ Nastavitve se shranijo v `~/.config/vektorizator/nastavitve.json`.
 
 Za JPG vklopi odstranjevanje šuma, majhne slike pa pred sledenjem poveča. Enote, krivulje in izhod ostanejo, kot jih nastaviš.
 
+## Obrni ploskve
+
+Razdelek **Obrni ploskve** v nastavitvah:
+
+- **Notranje luknje / maske**: prosojne ali bele luknje znotraj ploskve postanejo polne ploskve, ploskev pa postane prosojna. Primer: črn pravokotnik s prosojnim krogom → v SVG ostane samo črn krog.
+- **Celotna slika (negativ)**: obrne vse, tudi prostor okoli ploskve.
+- **Barva obrnjenih ploskev**: prazno pomeni barvo okoliške ploskve.
+
+Pri slikah z belo podlago (JPG) vklopi tudi **Odstrani ozadje**, sicer slika nima lukenj. Velja tudi v samodejnem načinu.
+
 ## Ukazna vrstica
 
 ```bash
@@ -45,6 +55,7 @@ python3 vektorizator.py --cli slike/ -r -o izhod/                 # samodejno za
 python3 vektorizator.py --cli slike/ -r -o izhod/ -p "Logotip (malo barv)" --brez-ozadja
 python3 vektorizator.py --cli skeni/ -o izhod/ -p "Črno-belo / sken" --prag 140
 python3 vektorizator.py --cli logo.jpg -o izhod/ --paleta "#000000,#e30613" --mm 300
+python3 vektorizator.py --cli maske/ -o izhod/ --obrni-ploskve luknje   # luknje → ploskve
 python3 vektorizator.py --cli --help
 ```
 

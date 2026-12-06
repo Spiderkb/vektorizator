@@ -64,6 +64,8 @@ DEFAULTS = {
     "upscale_to": 2000,       # povečaj majhne slike do dolge stranice (0 = ne)
     "max_side": 5000,         # pomanjšaj prevelike slike
     "denoise": 3,             # mediani filter: 0, 3, 5
+    "invert_shapes": "off",   # off | holes (notranje luknje/maske postanejo ploskve) | all (negativ)
+    "invert_fill": "",        # barva obrnjenih ploskev; prazno = barva okoliške ploskve
     "unit": "px",             # px | mm
     "dpi": 300,               # za mm
 }
@@ -180,6 +182,41 @@ def _set_svg_size(svg: str, vb_w: float, vb_h: float, out_w: float, out_h: float
     return svg[:m.start()] + new + svg[m.end():]
 
 
+def _holes(shape: Image.Image) -> Image.Image:
+    """Vrne masko notranjih lukenj: prazna območja, ki niso povezana z robom slike.
+    shape: 'L', 255 = ploskev."""
+    try:
+        import numpy as np
+        from scipy import ndimage
+        a = np.asarray(shape) > 127
+        filled = ndimage.binary_fill_holes(a)
+        return Image.fromarray(((filled & ~a) * 255).astype("uint8"), "L")
+    except Exception:  # noqa: BLE001  — brez scipy: počasnejša pot s Pillow
+        from PIL import ImageDraw
+        w, h = shape.size
+        empty = Image.new("L", (w + 2, h + 2), 255)
+        empty.paste(shape.point(lambda v: 0 if v > 127 else 255), (1, 1))
+        ImageDraw.floodfill(empty, (0, 0), 128, thresh=0)   # zunanje prazno → 128
+        return empty.point(lambda v: 255 if v == 255 else 0).crop((1, 1, w + 1, h + 1))
+
+
+def _dominant_color(rgb: Image.Image, mask: Image.Image) -> str:
+    """Najpogostejša barva znotraj maske (255 = upoštevaj)."""
+    q = rgb.quantize(colors=16, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+    hist = q.histogram(mask=mask.point(lambda v: 255 if v > 127 else 0))
+    if not any(hist):
+        return "#000000"
+    idx = max(range(len(hist)), key=hist.__getitem__)
+    pal = q.getpalette()
+    return "#%02x%02x%02x" % tuple(pal[idx * 3: idx * 3 + 3])
+
+
+def _invert_target(shape: Image.Image, how: str) -> Image.Image:
+    if how == "all":
+        return ImageOps.invert(shape.point(lambda v: 255 if v > 127 else 0))
+    return _holes(shape)
+
+
 # --------------------------------------------------------------------------
 # Motorja
 # --------------------------------------------------------------------------
@@ -217,6 +254,24 @@ def _run_potrace(mask: Image.Image, o: dict) -> str:
     svg = re.sub(r"<\?xml[^>]*\?>\s*|<!DOCTYPE[^>]*>\s*", "", svg, flags=re.S)
     svg = re.sub(r"<metadata>.*?</metadata>\s*", "", svg, flags=re.S)
     return svg
+
+
+def _trace_mask(ink: Image.Image, o: dict, fill: str) -> str:
+    """Enobarvno sledenje maske ink ('L', 255 = oblika)."""
+    engine = o["engine_bw"] if (o["engine_bw"] != "potrace" or have_potrace()) else "vtracer"
+    if engine == "potrace":
+        mask = ImageOps.invert(ink).convert("1", dither=Image.Dither.NONE)
+        oo = dict(o, fill=fill)
+        return _run_potrace(mask, oo)
+    rgba = Image.new("RGBA", ink.size, (0, 0, 0, 0))
+    rgba.paste(Image.new("RGBA", ink.size, (0, 0, 0, 255)), mask=ink)
+    svg = _run_vtracer(rgba, dict(
+        clustering="color-cluster", color_precision=8, layer_difference=1,
+        filter_speckle=max(0, o["_speckle_px"]), mode=o["curve"],
+        corner_threshold=int(o["corner"]), length_threshold=float(o["length"]),
+        splice_threshold=int(o["splice"]), path_precision=int(o["precision"])))
+    svg = re.sub(r"<!--.*?-->\s*", "", svg, flags=re.S)
+    return re.sub(r'fill="#[0-9A-Fa-f]{3,8}"', f'fill="{fill}"', svg)
 
 
 # --------------------------------------------------------------------------
@@ -269,20 +324,12 @@ def convert_image(src: str | Path, opts: dict) -> tuple[str, dict]:
         if has_alpha:
             ink = Image.composite(ink, Image.new("L", ink.size, 0), alpha.point(lambda a: 255 if a > 127 else 0))
         fill = norm_hex(o["fill"])
-        engine = o["engine_bw"] if (o["engine_bw"] != "potrace" or have_potrace()) else "vtracer"
-        if engine == "potrace":
-            mask = ImageOps.invert(ink).convert("1", dither=Image.Dither.NONE)
-            svg = _run_potrace(mask, o)
-        else:
-            rgba = Image.new("RGBA", ink.size, (0, 0, 0, 0))
-            rgba.paste(Image.new("RGBA", ink.size, (0, 0, 0, 255)), mask=ink)
-            svg = _run_vtracer(rgba, dict(
-                clustering="color-cluster", color_precision=8, layer_difference=1,
-                filter_speckle=max(0, speckle_px), mode=o["curve"],
-                corner_threshold=int(o["corner"]), length_threshold=float(o["length"]),
-                splice_threshold=int(o["splice"]), path_precision=int(o["precision"])))
-            svg = re.sub(r'fill="#[0-9A-Fa-f]{3,8}"', f'fill="{fill}"', svg)
-        if not o["remove_bg"]:
+        inverted = o["invert_shapes"] in ("holes", "all")
+        if inverted:
+            ink = _invert_target(ink, o["invert_shapes"])
+            fill = norm_hex(o["invert_fill"], fill) if o["invert_fill"].strip() else fill
+        svg = _trace_mask(ink, o, fill)
+        if not o["remove_bg"] and not inverted:
             svg = re.sub(r"(<svg\b[^>]*>)", r'\1<rect width="100%" height="100%" fill="#ffffff"/>', svg, count=1)
             colors_used.append("#ffffff")
         colors_used.append(fill)
@@ -303,9 +350,19 @@ def convert_image(src: str | Path, opts: dict) -> tuple[str, dict]:
             from PIL import ImageChops
             same = ImageChops.multiply(ImageChops.multiply(near(r, bgc[0]), near(g, bgc[1])), near(b, bgc[2]))
             out_alpha = ImageChops.subtract(out_alpha, same)
+        if o["invert_shapes"] in ("holes", "all"):
+            # obrat: luknje/maske v ploskvah postanejo ploskve, ploskve postanejo prosojne
+            if o["invert_fill"].strip():
+                fill = norm_hex(o["invert_fill"])
+            else:
+                fill = _dominant_color(rgb, out_alpha)
+            svg = _trace_mask(_invert_target(out_alpha, o["invert_shapes"]), o, fill)
+            colors_used.append(fill)
+        else:
+            svg = None
         rgba = rgb.convert("RGBA")
         rgba.putalpha(out_alpha)
-        svg = _run_vtracer(rgba, dict(
+        svg = svg if svg is not None else _run_vtracer(rgba, dict(
             clustering="color-cluster",
             color_precision=8 if quantized else 6,
             layer_difference=1 if quantized else 16,
@@ -313,7 +370,7 @@ def convert_image(src: str | Path, opts: dict) -> tuple[str, dict]:
             corner_threshold=int(o["corner"]), length_threshold=float(o["length"]),
             splice_threshold=int(o["splice"]), path_precision=int(o["precision"])))
         svg = re.sub(r"<!--.*?-->\s*", "", svg, flags=re.S)
-        if pal_rgb:  # zaokroži barve na točno paleto (VTracer pri spajanju madežev povpreči barve)
+        if pal_rgb and not colors_used:  # zaokroži barve na točno paleto (VTracer pri spajanju madežev povpreči barve)
             svg = _snap_fills(svg, pal_rgb)
 
     # velikost izhoda
@@ -448,8 +505,9 @@ def analyze_image(src: str | Path) -> tuple[dict, dict]:
     border_uniform = sum(1 for c in border if sum((x - y) ** 2 for x, y in zip(c, bgc)) < 35 ** 2) / len(border)
 
     # odločitev
+    bg_dark = (0.299 * bgc[0] + 0.587 * bgc[1] + 0.114 * bgc[2]) < thr   # podlaga (rob slike) je temna
     if grayish > 0.97 and bimodal > 0.93:
-        ink = (dark if dark <= light else light) / max(1, len(gvals))
+        ink = (light if bg_dark else dark) / max(1, len(gvals))
         kind = "line" if ink < 0.06 else "bw"
     elif gradient > 0.22 and k97 > 24:
         kind = "photo"
@@ -461,7 +519,7 @@ def analyze_image(src: str | Path) -> tuple[dict, dict]:
     o = {}
     speck = max(2, round(long_side / 300))
     if kind in ("bw", "line"):
-        invert = dark > light * 1.5                       # svetlo besedilo na temni podlagi
+        invert = bg_dark                                  # svetlo besedilo na temni podlagi
         o.update(mode="bw", threshold=int(min(230, max(25, thr))), invert=bool(invert), remove_bg=True,
                  speckle=speck * (1 if kind == "line" else 2),
                  alphamax=0.6 if kind == "line" else 1.0, opttol=0.15 if kind == "line" else 0.2,
@@ -602,6 +660,9 @@ def cli(argv) -> int:
     ap.add_argument("--madezi", type=int, help="odstrani madeže manjše od N px")
     ap.add_argument("--mm", type=float, metavar="DPI", help="velikost SVG v mm pri danem DPI")
     ap.add_argument("--motor-bw", choices=["potrace", "vtracer"])
+    ap.add_argument("--obrni-ploskve", choices=["luknje", "vse"],
+                    help="luknje = notranje maske postanejo ploskve; vse = negativ cele slike")
+    ap.add_argument("--barva-obrata", help="barva obrnjenih ploskev (privzeto barva okoliške ploskve)")
     a = ap.parse_args(argv)
 
     opts = dict(DEFAULTS)
@@ -620,6 +681,8 @@ def cli(argv) -> int:
     if a.madezi is not None: opts["speckle"] = a.madezi
     if a.mm: opts["unit"], opts["dpi"] = "mm", a.mm
     if a.motor_bw: opts["engine_bw"] = a.motor_bw
+    if a.obrni_ploskve: opts["invert_shapes"] = {"luknje": "holes", "vse": "all"}[a.obrni_ploskve]
+    if a.barva_obrata: opts["invert_fill"] = a.barva_obrata
 
     files = collect_images(a.vhodi, a.rekurzivno)
     if not files:
@@ -899,6 +962,18 @@ def run_gui():
     add("Povečaj majhne do (px)", lambda p: ttk.Spinbox(p, from_=0, to=6000, increment=250, textvariable=V["upscale_to"], width=7),
         "Gladkejši robovi pri majhnih slikah. 0 = ne povečuj (največ 4×).")
     add("Največja obdelava (px)", lambda p: ttk.Spinbox(p, from_=500, to=12000, increment=500, textvariable=V["max_side"], width=7))
+
+    section("Obrni ploskve")
+    inv_map = {"Ne": "off", "Notranje luknje / maske": "holes", "Celotna slika (negativ)": "all"}
+    inv_lbl = tk.StringVar(value={v: k for k, v in inv_map.items()}.get(V["invert_shapes"].get(), "Ne"))
+    inv_lbl.trace_add("write", lambda *_: V["invert_shapes"].set(inv_map.get(inv_lbl.get(), "off")))
+    V["invert_shapes"].trace_add("write", lambda *_: inv_lbl.get() != {v: k for k, v in inv_map.items()}.get(
+        V["invert_shapes"].get()) and inv_lbl.set({v: k for k, v in inv_map.items()}.get(V["invert_shapes"].get(), "Ne")))
+    add("Obrat", lambda p: ttk.Combobox(p, textvariable=inv_lbl, values=list(inv_map), state="readonly"),
+        "Luknje in maske v ploskvah postanejo polne ploskve, ploskve pa prosojne. "
+        "»Celotna slika« obrne vse, tudi zunanji rob.")
+    add("Barva obrnjenih ploskev", lambda p: ttk.Entry(p, textvariable=V["invert_fill"], width=10),
+        "Prazno = barva okoliške ploskve.")
 
     section("Krivulje (VTracer)")
     def curve_w(p):
